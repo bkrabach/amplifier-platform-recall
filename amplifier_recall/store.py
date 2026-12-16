@@ -11,6 +11,21 @@ import uuid
 from contextlib import contextmanager
 
 
+_SIGNATURE_PREFIX = 'v2:'
+
+
+def _encode_signature(signature):
+    if signature is None:
+        return None
+    return signature if signature.startswith(_SIGNATURE_PREFIX) else _SIGNATURE_PREFIX + signature
+
+
+def _decode_signature(signature):
+    if isinstance(signature, str) and signature.startswith(_SIGNATURE_PREFIX):
+        return signature[len(_SIGNATURE_PREFIX):]
+    return signature
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
@@ -99,21 +114,41 @@ class RecallStore:
                 )
                 if self.db.execute('SELECT 1 FROM message_rows LIMIT 1').fetchone() is not None:
                     self.db.execute("INSERT INTO message_fts(message_fts) VALUES('rebuild')")
+                # Mark migrated source signatures with v2: prefix so a rolled-back
+                # legacy binary sees a signature mismatch and re-indexes instead of
+                # returning silent empty search results.
+                for sid, sig in self.db.execute('SELECT id, signature FROM sources').fetchall():
+                    if isinstance(sig, str) and not sig.startswith(_SIGNATURE_PREFIX):
+                        self.db.execute(
+                            'UPDATE sources SET signature=? WHERE id=?',
+                            (_encode_signature(sig), sid),
+                        )
             elif legacy_row is not None:
                 # A downgraded older binary recreated legacy `messages` and wrote to it.
-                # Reconcile any sessions present in `messages` into `message_rows` so
-                # triggers keep `message_fts` consistent, then drop the legacy table.
+                # Any source whose raw signature lacks the v2: prefix was written by the
+                # legacy writer (even if it replaced with zero indexable messages).
                 if "content='message_rows'" not in (legacy_row[0] or ''):
-                    legacy_sids = [
+                    touched_sids = {
                         row[0] for row in self.db.execute('SELECT DISTINCT session_id FROM messages').fetchall()
+                    }
+                    legacy_sources = [
+                        (sid, sig)
+                        for sid, sig in self.db.execute('SELECT id, signature FROM sources').fetchall()
+                        if isinstance(sig, str) and not sig.startswith(_SIGNATURE_PREFIX)
                     ]
-                    for sid in legacy_sids:
+                    touched_sids.update(sid for sid, _ in legacy_sources)
+                    for sid in touched_sids:
                         self.db.execute('DELETE FROM message_rows WHERE session_id=?', (sid,))
                     self.db.execute(
                         'INSERT INTO message_rows(session_id, identity, text, metadata) '
                         'SELECT session_id, identity, text, metadata FROM messages'
                     )
-                    # Also drop message_rows for any sessions deleted by the legacy writer from `sources`.
+                    for sid, sig in legacy_sources:
+                        self.db.execute(
+                            'UPDATE sources SET signature=? WHERE id=?',
+                            (_encode_signature(sig), sid),
+                        )
+                    # Drop message_rows for any sessions deleted by the legacy writer from `sources`.
                     self.db.execute(
                         'DELETE FROM message_rows WHERE session_id NOT IN (SELECT id FROM sources)'
                     )
@@ -143,7 +178,7 @@ class RecallStore:
 
     def signatures(self):
         with self.lock:
-            return dict(self.db.execute('SELECT id,signature FROM sources'))
+            return {sid: _decode_signature(sig) for sid, sig in self.db.execute('SELECT id,signature FROM sources')}
 
     def source_count(self):
         with self.lock:
@@ -152,14 +187,14 @@ class RecallStore:
     def signature(self, sid):
         with self.lock:
             row = self.db.execute('SELECT signature FROM sources WHERE id=?', (sid,)).fetchone()
-            return row[0] if row is not None else None
+            return _decode_signature(row[0]) if row is not None else None
 
     def replace(self, session, signature, revision, rows):
         sid = session['id']
         with self.lock, self.db:
             self.db.execute('DELETE FROM message_rows WHERE session_id=?', (sid,))
             self.db.execute('INSERT OR REPLACE INTO sources VALUES (?,?,?,?)',
-                (sid, signature, json.dumps(revision), json.dumps(session)))
+                (sid, _encode_signature(signature), json.dumps(revision), json.dumps(session)))
             values = []
             for index, row in enumerate(rows):
                 if row.get('role') not in {'user', 'assistant', 'task', 'artifact'} or not isinstance(row.get('text'), str):

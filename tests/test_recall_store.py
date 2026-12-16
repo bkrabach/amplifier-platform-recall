@@ -151,8 +151,20 @@ def test_legacy_downgrade_writer_cannot_corrupt_message_fts(tmp_path):
     finally:
         store.close()
 
-    # Simulate an older binary opening the migrated DB, recreating standalone `messages`,
-    # updating s1, and deleting s2 from `sources`.
+    # Simulate an older binary opening the migrated DB:
+    # - its signatures() sees the v2: prefix mismatch so it re-indexes
+    # - it recreates standalone `messages`, updates s1, replaces s3 with ZERO
+    #   indexable messages, and deletes s2 from `sources`.
+    store = RecallStore(path)
+    try:
+        store.replace({'id': 's3'}, 'sig3', 1, [{'id': 'm3', 'role': 'assistant', 'text': 'stale indigo note'}])
+        raw_sig = store.db.execute("SELECT signature FROM sources WHERE id='s1'").fetchone()[0]
+        assert raw_sig.startswith('v2:')
+        assert store.signature('s1') == 'sig1'
+        assert store.signatures()['s1'] == 'sig1'
+    finally:
+        store.close()
+
     legacy = sqlite3.connect(path)
     legacy.executescript('''
         CREATE VIRTUAL TABLE IF NOT EXISTS messages USING fts5(
@@ -162,6 +174,9 @@ def test_legacy_downgrade_writer_cannot_corrupt_message_fts(tmp_path):
     legacy.execute("DELETE FROM messages WHERE session_id='s1'")
     legacy.execute("INSERT INTO messages VALUES ('legacy amber replacement', 's1', 'm1', ?)", (meta,))
     legacy.execute("INSERT OR REPLACE INTO sources VALUES ('s1', 'sig-legacy', '2', ?)", (json.dumps({'id': 's1'}),))
+    # Legacy writer replaces s3 with zero indexable messages (no rows inserted into messages).
+    legacy.execute("DELETE FROM messages WHERE session_id='s3'")
+    legacy.execute("INSERT OR REPLACE INTO sources VALUES ('s3', 'sig3-empty', '2', ?)", (json.dumps({'id': 's3'}),))
     legacy.execute("DELETE FROM sources WHERE id='s2'")
     legacy.commit()
     legacy.close()
@@ -169,11 +184,13 @@ def test_legacy_downgrade_writer_cannot_corrupt_message_fts(tmp_path):
     # Reopening with new RecallStore reconciles cleanly without FTS5 corruption.
     store = RecallStore(path)
     try:
-        assert store.search('cobalt', {'s1', 's2'})['items'] == []
-        assert store.search('emerald', {'s1', 's2'})['items'] == []
-        found = store.search('amber', {'s1', 's2'})['items']
+        assert store.search('cobalt', {'s1', 's2', 's3'})['items'] == []
+        assert store.search('emerald', {'s1', 's2', 's3'})['items'] == []
+        assert store.search('indigo', {'s1', 's2', 's3'})['items'] == []
+        found = store.search('amber', {'s1', 's2', 's3'})['items']
         assert len(found) == 1 and found[0]['sessionId'] == 's1'
         assert store.message('s1', 'm1')['text'] == 'legacy amber replacement'
+        assert store.signature('s3') == 'sig3-empty'
         assert store.db.execute("SELECT 1 FROM sqlite_master WHERE name='messages'").fetchone() is None
     finally:
         store.close()
