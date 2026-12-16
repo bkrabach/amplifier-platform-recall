@@ -133,5 +133,47 @@ def test_legacy_fts_migrates_atomically_preserving_duplicate_identities(tmp_path
         assert store.search('cobalt', {'s1'})['items'] == []
         assert len(store.search('fresh', {'s1'})['items']) == 1
         assert store.message('s1', 'm2')['text'] == 'fresh indexed row'
+        store.delete_sources(['s1'])
+        assert store.source_count() == 0
+        assert store.search('fresh', {'s1'})['items'] == []
+    finally:
+        store.close()
+
+
+def test_legacy_downgrade_writer_cannot_corrupt_message_fts(tmp_path):
+    import sqlite3
+
+    path = tmp_path / 'recall.db'
+    store = RecallStore(path)
+    try:
+        store.replace({'id': 's1'}, 'sig1', 1, [{'id': 'm1', 'role': 'assistant', 'text': 'initial cobalt note'}])
+        store.replace({'id': 's2'}, 'sig2', 1, [{'id': 'm2', 'role': 'assistant', 'text': 'second emerald note'}])
+    finally:
+        store.close()
+
+    # Simulate an older binary opening the migrated DB, recreating standalone `messages`,
+    # updating s1, and deleting s2 from `sources`.
+    legacy = sqlite3.connect(path)
+    legacy.executescript('''
+        CREATE VIRTUAL TABLE IF NOT EXISTS messages USING fts5(
+            text, session_id UNINDEXED, identity UNINDEXED, metadata UNINDEXED, tokenize='unicode61');
+    ''')
+    meta = json.dumps({'index': 0, 'messageId': 'm1', 'role': 'assistant'})
+    legacy.execute("DELETE FROM messages WHERE session_id='s1'")
+    legacy.execute("INSERT INTO messages VALUES ('legacy amber replacement', 's1', 'm1', ?)", (meta,))
+    legacy.execute("INSERT OR REPLACE INTO sources VALUES ('s1', 'sig-legacy', '2', ?)", (json.dumps({'id': 's1'}),))
+    legacy.execute("DELETE FROM sources WHERE id='s2'")
+    legacy.commit()
+    legacy.close()
+
+    # Reopening with new RecallStore reconciles cleanly without FTS5 corruption.
+    store = RecallStore(path)
+    try:
+        assert store.search('cobalt', {'s1', 's2'})['items'] == []
+        assert store.search('emerald', {'s1', 's2'})['items'] == []
+        found = store.search('amber', {'s1', 's2'})['items']
+        assert len(found) == 1 and found[0]['sessionId'] == 's1'
+        assert store.message('s1', 'm1')['text'] == 'legacy amber replacement'
+        assert store.db.execute("SELECT 1 FROM sqlite_master WHERE name='messages'").fetchone() is None
     finally:
         store.close()

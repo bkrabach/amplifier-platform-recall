@@ -42,44 +42,82 @@ class RecallStore:
         self._ensure_fts_schema()
 
     def _ensure_fts_schema(self):
+        # Fast-path read without acquiring a SQLite write lock on ordinary opens.
+        fts_row = self.db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='message_fts'"
+        ).fetchone()
+        legacy_row = self.db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='messages'"
+        ).fetchone()
+        if fts_row is not None and legacy_row is None:
+            return
         # Use explicit BEGIN IMMEDIATE + individual execute() statements (never
-        # executescript, which implicitly commits) so legacy migration is atomic.
+        # executescript, which implicitly commits) so legacy migration or
+        # mixed-version reconciliation is atomic.
         self.db.execute('BEGIN IMMEDIATE')
         try:
-            row = self.db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='messages'").fetchone()
-            if row is not None and "content='message_rows'" not in (row[0] or ''):
-                self.db.execute('DELETE FROM message_rows')
+            fts_row = self.db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='message_fts'"
+            ).fetchone()
+            legacy_row = self.db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='messages'"
+            ).fetchone()
+            if fts_row is None:
+                if legacy_row is not None and "content='message_rows'" not in (legacy_row[0] or ''):
+                    self.db.execute('DELETE FROM message_rows')
+                    self.db.execute(
+                        'INSERT INTO message_rows(session_id, identity, text, metadata) '
+                        'SELECT session_id, identity, text, metadata FROM messages'
+                    )
+                if legacy_row is not None:
+                    self.db.execute('DROP TABLE messages')
+                    legacy_row = None
+                self.db.execute('DROP TRIGGER IF EXISTS message_rows_ai')
+                self.db.execute('DROP TRIGGER IF EXISTS message_rows_ad')
+                self.db.execute('DROP TRIGGER IF EXISTS message_rows_au')
                 self.db.execute(
-                    'INSERT INTO message_rows(session_id, identity, text, metadata) '
-                    'SELECT session_id, identity, text, metadata FROM messages'
-                )
-                self.db.execute('DROP TABLE messages')
-                row = None
-            if row is None:
-                self.db.execute(
-                    "CREATE VIRTUAL TABLE messages USING fts5("
+                    "CREATE VIRTUAL TABLE message_fts USING fts5("
                     "text, session_id UNINDEXED, identity UNINDEXED, metadata UNINDEXED, "
                     "content='message_rows', content_rowid='id', tokenize='unicode61')"
                 )
                 self.db.execute(
-                    'CREATE TRIGGER IF NOT EXISTS message_rows_ai AFTER INSERT ON message_rows BEGIN '
-                    'INSERT INTO messages(rowid, text, session_id, identity, metadata) '
+                    'CREATE TRIGGER message_rows_ai AFTER INSERT ON message_rows BEGIN '
+                    'INSERT INTO message_fts(rowid, text, session_id, identity, metadata) '
                     'VALUES (new.id, new.text, new.session_id, new.identity, new.metadata); END'
                 )
                 self.db.execute(
-                    'CREATE TRIGGER IF NOT EXISTS message_rows_ad AFTER DELETE ON message_rows BEGIN '
-                    "INSERT INTO messages(messages, rowid, text, session_id, identity, metadata) "
+                    'CREATE TRIGGER message_rows_ad AFTER DELETE ON message_rows BEGIN '
+                    "INSERT INTO message_fts(message_fts, rowid, text, session_id, identity, metadata) "
                     "VALUES ('delete', old.id, old.text, old.session_id, old.identity, old.metadata); END"
                 )
                 self.db.execute(
-                    'CREATE TRIGGER IF NOT EXISTS message_rows_au AFTER UPDATE ON message_rows BEGIN '
-                    "INSERT INTO messages(messages, rowid, text, session_id, identity, metadata) "
+                    'CREATE TRIGGER message_rows_au AFTER UPDATE ON message_rows BEGIN '
+                    "INSERT INTO message_fts(message_fts, rowid, text, session_id, identity, metadata) "
                     "VALUES ('delete', old.id, old.text, old.session_id, old.identity, old.metadata); "
-                    'INSERT INTO messages(rowid, text, session_id, identity, metadata) '
+                    'INSERT INTO message_fts(rowid, text, session_id, identity, metadata) '
                     'VALUES (new.id, new.text, new.session_id, new.identity, new.metadata); END'
                 )
                 if self.db.execute('SELECT 1 FROM message_rows LIMIT 1').fetchone() is not None:
-                    self.db.execute("INSERT INTO messages(messages) VALUES('rebuild')")
+                    self.db.execute("INSERT INTO message_fts(message_fts) VALUES('rebuild')")
+            elif legacy_row is not None:
+                # A downgraded older binary recreated legacy `messages` and wrote to it.
+                # Reconcile any sessions present in `messages` into `message_rows` so
+                # triggers keep `message_fts` consistent, then drop the legacy table.
+                if "content='message_rows'" not in (legacy_row[0] or ''):
+                    legacy_sids = [
+                        row[0] for row in self.db.execute('SELECT DISTINCT session_id FROM messages').fetchall()
+                    ]
+                    for sid in legacy_sids:
+                        self.db.execute('DELETE FROM message_rows WHERE session_id=?', (sid,))
+                    self.db.execute(
+                        'INSERT INTO message_rows(session_id, identity, text, metadata) '
+                        'SELECT session_id, identity, text, metadata FROM messages'
+                    )
+                    # Also drop message_rows for any sessions deleted by the legacy writer from `sources`.
+                    self.db.execute(
+                        'DELETE FROM message_rows WHERE session_id NOT IN (SELECT id FROM sources)'
+                    )
+                self.db.execute('DROP TABLE messages')
             self.db.commit()
         except BaseException:
             self.db.rollback()
@@ -134,6 +172,15 @@ class RecallStore:
             self.db.executemany('INSERT INTO message_rows(session_id, identity, text, metadata) VALUES (?,?,?,?)', values)
         return len(values)
 
+    def delete_sources(self, session_ids):
+        ids = [sid for sid in session_ids if sid]
+        if not ids:
+            return
+        with self.lock, self.db:
+            for sid in ids:
+                self.db.execute('DELETE FROM message_rows WHERE session_id=?', (sid,))
+                self.db.execute('DELETE FROM sources WHERE id=?', (sid,))
+
     def prune(self, retained):
         with self.lock, self.db:
             for sid, in self.db.execute('SELECT id FROM sources').fetchall():
@@ -151,11 +198,11 @@ class RecallStore:
             self.db.execute('CREATE TEMP TABLE IF NOT EXISTS allowed_sources(id TEXT PRIMARY KEY)')
             self.db.execute('DELETE FROM allowed_sources')
             self.db.executemany('INSERT INTO allowed_sources VALUES (?)', ((sid,) for sid in allowed))
-            values = self.db.execute('''SELECT messages.session_id,messages.identity,messages.metadata,
-              snippet(messages,0,'','',' … ',48),sources.value,sources.revision,bm25(messages)
-              FROM messages JOIN allowed_sources ON allowed_sources.id=messages.session_id
-              JOIN sources ON sources.id=messages.session_id WHERE messages MATCH ?
-              ORDER BY bm25(messages),messages.session_id,messages.identity LIMIT ? OFFSET ?''',
+            values = self.db.execute('''SELECT message_fts.session_id,message_fts.identity,message_fts.metadata,
+              snippet(message_fts,0,'','',' … ',48),sources.value,sources.revision,bm25(message_fts)
+              FROM message_fts JOIN allowed_sources ON allowed_sources.id=message_fts.session_id
+              JOIN sources ON sources.id=message_fts.session_id WHERE message_fts MATCH ?
+              ORDER BY bm25(message_fts),message_fts.session_id,message_fts.identity LIMIT ? OFFSET ?''',
                 (match, limit+1, offset)).fetchall()
         items = [{'sessionId': sid, 'messageId': identity, **json.loads(metadata), 'snippet': snippet[:1000],
             'session': json.loads(session), 'sourceRevision': json.loads(revision), 'rank': score,
