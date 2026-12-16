@@ -99,3 +99,39 @@ def test_personalization_reopen_retains_settings_and_never_replays_claim(tmp_pat
             personalization.claim('workspace', 'source', 'revision-two', 1)
     finally:
         store.close()
+
+
+def test_legacy_fts_migrates_atomically_preserving_duplicate_identities(tmp_path):
+    import sqlite3
+
+    path = tmp_path / 'recall.db'
+    legacy = sqlite3.connect(path)
+    legacy.executescript('''
+        CREATE TABLE sources(id TEXT PRIMARY KEY, signature TEXT, revision TEXT, value TEXT);
+        CREATE VIRTUAL TABLE messages USING fts5(text, session_id UNINDEXED, identity UNINDEXED, metadata UNINDEXED, tokenize='unicode61');
+        CREATE TABLE memories(id TEXT PRIMARY KEY, scope TEXT, target TEXT, revision INTEGER, value TEXT);
+        CREATE TABLE memory_versions(id TEXT, revision INTEGER, value TEXT, PRIMARY KEY(id,revision));
+        CREATE TABLE memory_receipts(id TEXT PRIMARY KEY, fingerprint TEXT, result TEXT);
+    ''')
+    legacy.execute("INSERT INTO sources VALUES ('s1', 'sig1', '1', ?)", (json.dumps({'id': 's1'}),))
+    meta = json.dumps({'index': 0, 'messageId': 'dup', 'role': 'user'})
+    legacy.execute("INSERT INTO messages VALUES ('first unique cobalt', 's1', 'dup', ?)", (meta,))
+    legacy.execute("INSERT INTO messages VALUES ('second unique saffron', 's1', 'dup', ?)", (meta,))
+    legacy.commit()
+    legacy.close()
+
+    store = RecallStore(path)
+    try:
+        assert store.source_count() == 1
+        assert store.signature('s1') == 'sig1'
+        assert len(store.search('cobalt', {'s1'})['items']) == 1
+        assert len(store.search('saffron', {'s1'})['items']) == 1
+        assert store.message('s1', 'dup')['text'] in {'first unique cobalt', 'second unique saffron'}
+        count = store.db.execute("SELECT COUNT(*) FROM message_rows WHERE session_id='s1'").fetchone()[0]
+        assert count == 2
+        store.replace({'id': 's1'}, 'sig2', 2, [{'id': 'm2', 'role': 'assistant', 'text': 'fresh indexed row'}])
+        assert store.search('cobalt', {'s1'})['items'] == []
+        assert len(store.search('fresh', {'s1'})['items']) == 1
+        assert store.message('s1', 'm2')['text'] == 'fresh indexed row'
+    finally:
+        store.close()

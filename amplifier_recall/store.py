@@ -22,15 +22,68 @@ class RecallStore:
         self.db = sqlite3.connect(path, check_same_thread=False)
         path.chmod(0o600)
         self.db.execute('PRAGMA journal_mode=WAL')
+        self.db.execute('PRAGMA cache_size=-32000')
+        self.db.execute('PRAGMA temp_store=MEMORY')
         self.db.execute('PRAGMA secure_delete=ON')
         self.db.executescript('''
           CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY, signature TEXT, revision TEXT, value TEXT);
-          CREATE VIRTUAL TABLE IF NOT EXISTS messages USING fts5(text, session_id UNINDEXED, identity UNINDEXED, metadata UNINDEXED, tokenize='unicode61');
+          CREATE TABLE IF NOT EXISTS message_rows(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            identity TEXT NOT NULL,
+            text TEXT NOT NULL,
+            metadata TEXT NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS message_rows_session_identity ON message_rows(session_id, identity);
           CREATE TABLE IF NOT EXISTS memories(id TEXT PRIMARY KEY, scope TEXT, target TEXT, revision INTEGER, value TEXT);
           CREATE TABLE IF NOT EXISTS memory_versions(id TEXT, revision INTEGER, value TEXT, PRIMARY KEY(id,revision));
           CREATE TABLE IF NOT EXISTS memory_receipts(id TEXT PRIMARY KEY, fingerprint TEXT, result TEXT);
         ''')
-        self.db.commit()
+        self._ensure_fts_schema()
+
+    def _ensure_fts_schema(self):
+        # Use explicit BEGIN IMMEDIATE + individual execute() statements (never
+        # executescript, which implicitly commits) so legacy migration is atomic.
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            row = self.db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='messages'").fetchone()
+            if row is not None and "content='message_rows'" not in (row[0] or ''):
+                self.db.execute('DELETE FROM message_rows')
+                self.db.execute(
+                    'INSERT INTO message_rows(session_id, identity, text, metadata) '
+                    'SELECT session_id, identity, text, metadata FROM messages'
+                )
+                self.db.execute('DROP TABLE messages')
+                row = None
+            if row is None:
+                self.db.execute(
+                    "CREATE VIRTUAL TABLE messages USING fts5("
+                    "text, session_id UNINDEXED, identity UNINDEXED, metadata UNINDEXED, "
+                    "content='message_rows', content_rowid='id', tokenize='unicode61')"
+                )
+                self.db.execute(
+                    'CREATE TRIGGER IF NOT EXISTS message_rows_ai AFTER INSERT ON message_rows BEGIN '
+                    'INSERT INTO messages(rowid, text, session_id, identity, metadata) '
+                    'VALUES (new.id, new.text, new.session_id, new.identity, new.metadata); END'
+                )
+                self.db.execute(
+                    'CREATE TRIGGER IF NOT EXISTS message_rows_ad AFTER DELETE ON message_rows BEGIN '
+                    "INSERT INTO messages(messages, rowid, text, session_id, identity, metadata) "
+                    "VALUES ('delete', old.id, old.text, old.session_id, old.identity, old.metadata); END"
+                )
+                self.db.execute(
+                    'CREATE TRIGGER IF NOT EXISTS message_rows_au AFTER UPDATE ON message_rows BEGIN '
+                    "INSERT INTO messages(messages, rowid, text, session_id, identity, metadata) "
+                    "VALUES ('delete', old.id, old.text, old.session_id, old.identity, old.metadata); "
+                    'INSERT INTO messages(rowid, text, session_id, identity, metadata) '
+                    'VALUES (new.id, new.text, new.session_id, new.identity, new.metadata); END'
+                )
+                if self.db.execute('SELECT 1 FROM message_rows LIMIT 1').fetchone() is not None:
+                    self.db.execute("INSERT INTO messages(messages) VALUES('rebuild')")
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
 
     def close(self):
         with self.lock:
@@ -54,10 +107,19 @@ class RecallStore:
         with self.lock:
             return dict(self.db.execute('SELECT id,signature FROM sources'))
 
+    def source_count(self):
+        with self.lock:
+            return int(self.db.execute('SELECT COUNT(*) FROM sources').fetchone()[0])
+
+    def signature(self, sid):
+        with self.lock:
+            row = self.db.execute('SELECT signature FROM sources WHERE id=?', (sid,)).fetchone()
+            return row[0] if row is not None else None
+
     def replace(self, session, signature, revision, rows):
         sid = session['id']
         with self.lock, self.db:
-            self.db.execute('DELETE FROM messages WHERE session_id=?', (sid,))
+            self.db.execute('DELETE FROM message_rows WHERE session_id=?', (sid,))
             self.db.execute('INSERT OR REPLACE INTO sources VALUES (?,?,?,?)',
                 (sid, signature, json.dumps(revision), json.dumps(session)))
             values = []
@@ -68,15 +130,15 @@ class RecallStore:
                 metadata = {'index': index, 'messageId': identity, 'role': row['role'], 'via': row.get('via'),
                     'sha256': hashlib.sha256(row['text'].encode()).hexdigest(),
                     'sourceKind':row.get('sourceKind','message'), 'recordId':row.get('recordId'), 'recordRevision':row.get('recordRevision')}
-                values.append((row['text'], sid, identity, json.dumps(metadata)))
-            self.db.executemany('INSERT INTO messages VALUES (?,?,?,?)', values)
+                values.append((sid, identity, row['text'], json.dumps(metadata)))
+            self.db.executemany('INSERT INTO message_rows(session_id, identity, text, metadata) VALUES (?,?,?,?)', values)
         return len(values)
 
     def prune(self, retained):
         with self.lock, self.db:
             for sid, in self.db.execute('SELECT id FROM sources').fetchall():
                 if sid not in retained:
-                    self.db.execute('DELETE FROM messages WHERE session_id=?', (sid,))
+                    self.db.execute('DELETE FROM message_rows WHERE session_id=?', (sid,))
                     self.db.execute('DELETE FROM sources WHERE id=?', (sid,))
 
     def search(self, query, allowed, offset=0, limit=20):
@@ -103,8 +165,9 @@ class RecallStore:
 
     def message(self, sid, identity, offset=0, limit=4000):
         with self.lock:
-            row = self.db.execute('''SELECT text,metadata,sources.revision FROM messages JOIN sources
-                ON sources.id=messages.session_id WHERE session_id=? AND identity=?''', (sid, identity)).fetchone()
+            row = self.db.execute('''SELECT message_rows.text,message_rows.metadata,sources.revision
+                FROM message_rows JOIN sources ON sources.id=message_rows.session_id
+                WHERE message_rows.session_id=? AND message_rows.identity=?''', (sid, identity)).fetchone()
         if row is None:
             raise ValueError('This indexed source is unavailable; refresh the index and search again.')
         text, metadata, revision = row
