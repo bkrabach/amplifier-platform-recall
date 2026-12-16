@@ -99,3 +99,98 @@ def test_personalization_reopen_retains_settings_and_never_replays_claim(tmp_pat
             personalization.claim('workspace', 'source', 'revision-two', 1)
     finally:
         store.close()
+
+
+def test_legacy_fts_migrates_atomically_preserving_duplicate_identities(tmp_path):
+    import sqlite3
+
+    path = tmp_path / 'recall.db'
+    legacy = sqlite3.connect(path)
+    legacy.executescript('''
+        CREATE TABLE sources(id TEXT PRIMARY KEY, signature TEXT, revision TEXT, value TEXT);
+        CREATE VIRTUAL TABLE messages USING fts5(text, session_id UNINDEXED, identity UNINDEXED, metadata UNINDEXED, tokenize='unicode61');
+        CREATE TABLE memories(id TEXT PRIMARY KEY, scope TEXT, target TEXT, revision INTEGER, value TEXT);
+        CREATE TABLE memory_versions(id TEXT, revision INTEGER, value TEXT, PRIMARY KEY(id,revision));
+        CREATE TABLE memory_receipts(id TEXT PRIMARY KEY, fingerprint TEXT, result TEXT);
+    ''')
+    legacy.execute("INSERT INTO sources VALUES ('s1', 'sig1', '1', ?)", (json.dumps({'id': 's1'}),))
+    meta = json.dumps({'index': 0, 'messageId': 'dup', 'role': 'user'})
+    legacy.execute("INSERT INTO messages VALUES ('first unique cobalt', 's1', 'dup', ?)", (meta,))
+    legacy.execute("INSERT INTO messages VALUES ('second unique saffron', 's1', 'dup', ?)", (meta,))
+    legacy.commit()
+    legacy.close()
+
+    store = RecallStore(path)
+    try:
+        assert store.source_count() == 1
+        assert store.signature('s1') == 'sig1'
+        assert len(store.search('cobalt', {'s1'})['items']) == 1
+        assert len(store.search('saffron', {'s1'})['items']) == 1
+        assert store.message('s1', 'dup')['text'] in {'first unique cobalt', 'second unique saffron'}
+        count = store.db.execute("SELECT COUNT(*) FROM message_rows WHERE session_id='s1'").fetchone()[0]
+        assert count == 2
+        store.replace({'id': 's1'}, 'sig2', 2, [{'id': 'm2', 'role': 'assistant', 'text': 'fresh indexed row'}])
+        assert store.search('cobalt', {'s1'})['items'] == []
+        assert len(store.search('fresh', {'s1'})['items']) == 1
+        assert store.message('s1', 'm2')['text'] == 'fresh indexed row'
+        store.delete_sources(['s1'])
+        assert store.source_count() == 0
+        assert store.search('fresh', {'s1'})['items'] == []
+    finally:
+        store.close()
+
+
+def test_legacy_downgrade_writer_cannot_corrupt_message_fts(tmp_path):
+    import sqlite3
+
+    path = tmp_path / 'recall.db'
+    store = RecallStore(path)
+    try:
+        store.replace({'id': 's1'}, 'sig1', 1, [{'id': 'm1', 'role': 'assistant', 'text': 'initial cobalt note'}])
+        store.replace({'id': 's2'}, 'sig2', 1, [{'id': 'm2', 'role': 'assistant', 'text': 'second emerald note'}])
+    finally:
+        store.close()
+
+    # Simulate an older binary opening the migrated DB:
+    # - its signatures() sees the v2: prefix mismatch so it re-indexes
+    # - it recreates standalone `messages`, updates s1, replaces s3 with ZERO
+    #   indexable messages, and deletes s2 from `sources`.
+    store = RecallStore(path)
+    try:
+        store.replace({'id': 's3'}, 'sig3', 1, [{'id': 'm3', 'role': 'assistant', 'text': 'stale indigo note'}])
+        raw_sig = store.db.execute("SELECT signature FROM sources WHERE id='s1'").fetchone()[0]
+        assert raw_sig.startswith('v2:')
+        assert store.signature('s1') == 'sig1'
+        assert store.signatures()['s1'] == 'sig1'
+    finally:
+        store.close()
+
+    legacy = sqlite3.connect(path)
+    legacy.executescript('''
+        CREATE VIRTUAL TABLE IF NOT EXISTS messages USING fts5(
+            text, session_id UNINDEXED, identity UNINDEXED, metadata UNINDEXED, tokenize='unicode61');
+    ''')
+    meta = json.dumps({'index': 0, 'messageId': 'm1', 'role': 'assistant'})
+    legacy.execute("DELETE FROM messages WHERE session_id='s1'")
+    legacy.execute("INSERT INTO messages VALUES ('legacy amber replacement', 's1', 'm1', ?)", (meta,))
+    legacy.execute("INSERT OR REPLACE INTO sources VALUES ('s1', 'sig-legacy', '2', ?)", (json.dumps({'id': 's1'}),))
+    # Legacy writer replaces s3 with zero indexable messages (no rows inserted into messages).
+    legacy.execute("DELETE FROM messages WHERE session_id='s3'")
+    legacy.execute("INSERT OR REPLACE INTO sources VALUES ('s3', 'sig3-empty', '2', ?)", (json.dumps({'id': 's3'}),))
+    legacy.execute("DELETE FROM sources WHERE id='s2'")
+    legacy.commit()
+    legacy.close()
+
+    # Reopening with new RecallStore reconciles cleanly without FTS5 corruption.
+    store = RecallStore(path)
+    try:
+        assert store.search('cobalt', {'s1', 's2', 's3'})['items'] == []
+        assert store.search('emerald', {'s1', 's2', 's3'})['items'] == []
+        assert store.search('indigo', {'s1', 's2', 's3'})['items'] == []
+        found = store.search('amber', {'s1', 's2', 's3'})['items']
+        assert len(found) == 1 and found[0]['sessionId'] == 's1'
+        assert store.message('s1', 'm1')['text'] == 'legacy amber replacement'
+        assert store.signature('s3') == 'sig3-empty'
+        assert store.db.execute("SELECT 1 FROM sqlite_master WHERE name='messages'").fetchone() is None
+    finally:
+        store.close()
