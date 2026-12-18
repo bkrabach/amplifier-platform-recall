@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "amplifier-recall"
-version = "0.1.2"
+version = "0.1.3"
 description = "Portable conversation search and versioned memory storage"
 readme = "README.md"
 requires-python = ">=3.13"
