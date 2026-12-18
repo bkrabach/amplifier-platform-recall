@@ -194,3 +194,67 @@ def test_legacy_downgrade_writer_cannot_corrupt_message_fts(tmp_path):
         assert store.db.execute("SELECT 1 FROM sqlite_master WHERE name='messages'").fetchone() is None
     finally:
         store.close()
+
+
+def test_interleaved_mixed_version_writers_preserve_newer_v2_source_and_reconcile_live_reads(tmp_path):
+    """A stale legacy `messages` row must never overwrite a newer v2: source on reopen,
+    and an open v2 store must reconcile an interleaved legacy write before serving search/signatures."""
+    import sqlite3
+
+    path = tmp_path / 'recall.sqlite3'
+    live = RecallStore(path)
+    try:
+        # 1. v2 writes rev 1 ("original")
+        live.replace({'id': 's1', 'title': 'One'}, 'sig-1', 1, [{'id': 'm1', 'role': 'user', 'text': 'original token'}])
+
+        # 2. Concurrent legacy v0.1.0 writer writes rev 2 ("intermediate") while `live` stays open!
+        legacy = sqlite3.connect(path)
+        try:
+            legacy.execute(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS messages USING fts5("
+                "text, session_id UNINDEXED, identity UNINDEXED, metadata UNINDEXED, tokenize='unicode61')"
+            )
+            legacy.execute(
+                "INSERT OR REPLACE INTO sources VALUES ('s1', 'sig-2', '2', '{\"id\":\"s1\",\"title\":\"One\"}')"
+            )
+            legacy.execute(
+                "INSERT INTO messages(text, session_id, identity, metadata) VALUES (?, ?, ?, ?)",
+                ('intermediate token', 's1', 'm1', json.dumps({'index': 0, 'messageId': 'm1', 'role': 'user'})),
+            )
+            legacy.commit()
+        finally:
+            legacy.close()
+
+        # Live reader sees reconciled rev 2 ("intermediate"), NOT stale rev 1 under sig-2!
+        assert live.signature('s1') == 'sig-2'
+        assert len(live.search('intermediate', {'s1'})['items']) == 1
+        assert live.search('original', {'s1'})['items'] == []
+
+        # 3. Now simulate legacy writer leaving stale rows in `messages`, THEN v2 writing rev 3 ("latest")
+        #    before reopen — reopen MUST preserve rev 3 ("latest") because raw signature has v2: prefix!
+        legacy2 = sqlite3.connect(path)
+        try:
+            legacy2.execute(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS messages USING fts5("
+                "text, session_id UNINDEXED, identity UNINDEXED, metadata UNINDEXED, tokenize='unicode61')"
+            )
+            legacy2.execute(
+                "INSERT INTO messages(text, session_id, identity, metadata) VALUES (?, ?, ?, ?)",
+                ('stale intermediate', 's1', 'm1', json.dumps({'index': 0, 'messageId': 'm1', 'role': 'user'})),
+            )
+            legacy2.commit()
+        finally:
+            legacy2.close()
+
+        live.replace({'id': 's1', 'title': 'One'}, 'sig-3', 3, [{'id': 'm1', 'role': 'user', 'text': 'latest token'}])
+    finally:
+        live.close()
+
+    reopened = RecallStore(path)
+    try:
+        assert reopened.signature('s1') == 'sig-3'
+        assert len(reopened.search('latest', {'s1'})['items']) == 1
+        assert reopened.search('stale', {'s1'})['items'] == []
+        assert reopened.db.execute("SELECT 1 FROM sqlite_master WHERE name='messages'").fetchone() is None
+    finally:
+        reopened.close()
