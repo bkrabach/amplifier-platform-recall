@@ -258,3 +258,56 @@ def test_interleaved_mixed_version_writers_preserve_newer_v2_source_and_reconcil
         assert reopened.db.execute("SELECT 1 FROM sqlite_master WHERE name='messages'").fetchone() is None
     finally:
         reopened.close()
+
+
+def test_consistent_read_pins_snapshot_and_reconciles_atomically_in_one_tx(tmp_path):
+    """_consistent_read pins one WAL snapshot (blocking concurrent legacy writes from tearing
+    a read) and reconciles+reads inside one uninterrupted BEGIN IMMEDIATE transaction."""
+    import sqlite3
+
+    path = tmp_path / 'recall.sqlite3'
+    store = RecallStore(path)
+    try:
+        store.replace({'id': 's1', 'title': 'One'}, 'sig-1', 1, [{'id': 'm1', 'role': 'user', 'text': 'rev1 token'}])
+
+        def _write_legacy(rev, text):
+            legacy = sqlite3.connect(path)
+            try:
+                legacy.execute(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS messages USING fts5("
+                    "text, session_id UNINDEXED, identity UNINDEXED, metadata UNINDEXED, tokenize='unicode61')"
+                )
+                legacy.execute("DELETE FROM messages WHERE session_id='s1'")
+                legacy.execute(
+                    "INSERT OR REPLACE INTO sources VALUES ('s1', ?, ?, '{\"id\":\"s1\",\"title\":\"One\"}')",
+                    (f'sig-{rev}', str(rev)),
+                )
+                legacy.execute(
+                    "INSERT INTO messages(text, session_id, identity, metadata) VALUES (?, 's1', 'm1', ?)",
+                    (text, json.dumps({'index': 0, 'messageId': 'm1', 'role': 'user'})),
+                )
+                legacy.commit()
+            finally:
+                legacy.close()
+
+        # 1. Snapshot-pin check: if a legacy writer commits AFTER BEGIN + sqlite_master check,
+        #    reader() still sees the consistent rev-1 snapshot (never rev-1 text with rev-2 revision!).
+        def _reader_with_concurrent_legacy_commit():
+            _write_legacy(2, 'rev2 token')
+            return store.db.execute(
+                "SELECT message_rows.text, sources.revision FROM message_rows "
+                "JOIN sources ON sources.id=message_rows.session_id WHERE message_rows.session_id='s1'"
+            ).fetchone()
+
+        text, rev = store._consistent_read(_reader_with_concurrent_legacy_commit)
+        assert (text, rev) == ('rev1 token', '1')
+        assert not store.db.in_transaction
+
+        # 2. Next read sees legacy `messages`, reconciles and reads in ONE BEGIN IMMEDIATE tx.
+        msg = store.message('s1', 'm1')
+        assert msg['text'] == 'rev2 token'
+        assert msg['sourceRevision'] == 2
+        assert not store.db.in_transaction
+        assert store.db.execute("SELECT 1 FROM sqlite_master WHERE name='messages'").fetchone() is None
+    finally:
+        store.close()
